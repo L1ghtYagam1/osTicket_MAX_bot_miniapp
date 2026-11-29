@@ -2,7 +2,7 @@ import asyncio
 import json
 import logging
 import re
-from time import perf_counter
+from time import monotonic, perf_counter
 from typing import Any
 
 import aiohttp
@@ -12,6 +12,21 @@ from .config import get_settings
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
+
+# Снижение нагрузки на extended API osTicket:
+# - кэш деталей на короткое время: статус- и reply-синхронизация в одном цикле
+#   используют один HTTP-запрос на номер вместо двух;
+# - кэш рабочего варианта URL: не перебираем 4 варианта каждый раз;
+# - circuit-breaker: при серии ошибок (например плагин отдаёт 400 на всё) опрос
+#   сам замолкает на cooldown, а не долбит osTicket каждый цикл.
+EXT_DETAILS_TTL_SECONDS = 90
+EXT_FAIL_THRESHOLD = 8
+EXT_COOLDOWN_SECONDS = 1800
+
+_ext_details_cache: dict[str, tuple[float, dict]] = {}
+_ext_working_variant: int | None = None
+_ext_fail_count: int = 0
+_ext_cooldown_until: float = 0.0
 
 # Ограничение на одновременные соединения к osTicket, чтобы массовый опрос статусов
 # не превращался в мини-DDoS собственного helpdesk.
@@ -484,59 +499,62 @@ class OsTicketClient:
         except asyncio.TimeoutError as exc:
             raise RuntimeError("Timeout while reading ticket status from osTicket") from exc
 
+    def _extended_variants(self, external_ticket_id: str) -> list[tuple[str, dict | None]]:
+        """Возможные формы extended-эндпоинта у разных плагинов osTicket."""
+        variants: list[tuple[str, dict | None]] = [
+            (f"/tickets-get.php/{external_ticket_id}.json", None),
+        ]
+        try:
+            variants.append((f"/tickets-get.php/{self._numeric_ticket_id(external_ticket_id)}", None))
+        except RuntimeError:
+            pass
+        variants.append(("/tickets-get.php", {"number": str(external_ticket_id)}))
+        variants.append(("/tickets-search.php", {"query": str(external_ticket_id)}))
+        return variants
+
     async def get_extended_ticket_details(self, external_ticket_id: str) -> dict[str, Any]:
+        global _ext_working_variant, _ext_fail_count, _ext_cooldown_until
+        key = str(external_ticket_id)
+
+        # Кэш на цикл: статус- и reply-синхронизация делят один запрос.
+        cached = _ext_details_cache.get(key)
+        if cached is not None and (monotonic() - cached[0]) < EXT_DETAILS_TTL_SECONDS:
+            return cached[1]
+
+        # Circuit-breaker: после серии ошибок не трогаем osTicket до конца cooldown.
+        if monotonic() < _ext_cooldown_until:
+            raise RuntimeError("Extended API osTicket временно отключён (cooldown после ошибок)")
+
+        variants = self._extended_variants(external_ticket_id)
+        # Сначала пробуем вариант, который сработал в прошлый раз.
+        order = list(range(len(variants)))
+        if _ext_working_variant is not None and _ext_working_variant < len(variants):
+            order.remove(_ext_working_variant)
+            order.insert(0, _ext_working_variant)
+
         candidate_errors: list[str] = []
+        for idx in order:
+            path, params = variants[idx]
+            try:
+                data = await self._call_extended_api("GET", path, params=params)
+                ticket = extract_extended_ticket(data)
+                if ticket:
+                    _ext_working_variant = idx
+                    _ext_fail_count = 0
+                    _ext_details_cache[key] = (monotonic(), ticket)
+                    return ticket
+            except Exception as exc:
+                candidate_errors.append(str(exc))
 
-        # Variant 1: plugins that expect /tickets-get.php/{ticket_number}.json.
-        try:
-            data = await self._call_extended_api(
-                "GET",
-                f"/tickets-get.php/{str(external_ticket_id)}.json",
+        # Все варианты не сработали — считаем ошибки и при пороге включаем cooldown.
+        _ext_fail_count += 1
+        if _ext_fail_count >= EXT_FAIL_THRESHOLD:
+            _ext_cooldown_until = monotonic() + EXT_COOLDOWN_SECONDS
+            logger.warning(
+                "Extended API osTicket не отвечает (%d ошибок подряд) — пауза опроса на %d c",
+                _ext_fail_count,
+                EXT_COOLDOWN_SECONDS,
             )
-            ticket = extract_extended_ticket(data)
-            if ticket:
-                return ticket
-        except Exception as exc:
-            candidate_errors.append(str(exc))
-
-        # Variant 2: plugins that expect /tickets-get.php/<ticket_id>.
-        try:
-            data = await self._call_extended_api(
-                "GET",
-                f"/tickets-get.php/{self._numeric_ticket_id(external_ticket_id)}",
-            )
-            ticket = extract_extended_ticket(data)
-            if ticket:
-                return ticket
-        except Exception as exc:
-            candidate_errors.append(str(exc))
-
-        # Variant 3: plugins that expect /tickets-get.php?number=<ticket_number>.
-        try:
-            data = await self._call_extended_api(
-                "GET",
-                "/tickets-get.php",
-                params={"number": str(external_ticket_id)},
-            )
-            ticket = extract_extended_ticket(data)
-            if ticket:
-                return ticket
-        except Exception as exc:
-            candidate_errors.append(str(exc))
-
-        # Variant 4: fallback through search endpoint.
-        try:
-            data = await self._call_extended_api(
-                "GET",
-                "/tickets-search.php",
-                params={"query": str(external_ticket_id)},
-            )
-            ticket = extract_extended_ticket(data)
-            if ticket:
-                return ticket
-        except Exception as exc:
-            candidate_errors.append(str(exc))
-
         details = " | ".join(candidate_errors) if candidate_errors else "no response from extended API"
         raise RuntimeError(f"Extended API ticket details not found for {external_ticket_id}: {details}")
 
